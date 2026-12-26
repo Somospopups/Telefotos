@@ -1,16 +1,17 @@
 /**
  * TeleFotos - Réplica de Google Fotos con almacenamiento en Telegram
- * Backend: Express + SQLite + Telegram Bot API
+ * Backend: Express + libSQL (Turso o archivo local) + Telegram Bot API
  */
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const { Readable } = require('stream');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
-const Database = require('better-sqlite3');
+const { createClient } = require('@libsql/client');
 
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'telefotos-secret-cambiar-en-produccion';
@@ -19,8 +20,29 @@ const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 // ---------- Base de datos ----------
-const db = new Database(path.join(DATA_DIR, 'telefotos.db'));
-db.exec(`
+// Si existe TURSO_DATABASE_URL se usa Turso (nube, gratis). Si no, un archivo local.
+const client = createClient({
+  url: process.env.TURSO_DATABASE_URL || ('file:' + path.join(DATA_DIR, 'telefotos.db')),
+  authToken: process.env.TURSO_AUTH_TOKEN || undefined,
+});
+
+function prep(args) {
+  return args.map(v => (v === undefined ? null : typeof v === 'boolean' ? (v ? 1 : 0) : v));
+}
+function rowsOf(rs) {
+  return rs.rows.map(r => Object.fromEntries(rs.columns.map((c, i) => [c, r[i]])));
+}
+const db = {
+  all: async (sql, ...args) => rowsOf(await client.execute({ sql, args: prep(args) })),
+  get: async (sql, ...args) => rowsOf(await client.execute({ sql, args: prep(args) }))[0],
+  run: async (sql, ...args) => {
+    const rs = await client.execute({ sql, args: prep(args) });
+    return { lastInsertRowid: Number(rs.lastInsertRowid || 0) };
+  },
+  exec: (sql) => client.executeMultiple(sql),
+};
+
+const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   email TEXT UNIQUE NOT NULL,
@@ -67,14 +89,15 @@ CREATE TABLE IF NOT EXISTS shares (
   token TEXT UNIQUE NOT NULL,
   created_at TEXT DEFAULT (datetime('now'))
 );
-`);
+`;
 
-// Migración: columnas para login con Telegram
-{
-  const cols = db.prepare("PRAGMA table_info(users)").all().map(c => c.name);
-  if (!cols.includes('telegram_id')) db.exec("ALTER TABLE users ADD COLUMN telegram_id TEXT");
-  if (!cols.includes('telegram_username')) db.exec("ALTER TABLE users ADD COLUMN telegram_username TEXT");
-  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(telegram_id)");
+async function initDb() {
+  await db.exec(SCHEMA);
+  // Migración: columnas para login con Telegram
+  const cols = (await db.all('PRAGMA table_info(users)')).map(c => c.name);
+  if (!cols.includes('telegram_id')) await db.exec('ALTER TABLE users ADD COLUMN telegram_id TEXT');
+  if (!cols.includes('telegram_username')) await db.exec('ALTER TABLE users ADD COLUMN telegram_username TEXT');
+  await db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(telegram_id)');
 }
 
 // ---------- App ----------
@@ -105,8 +128,14 @@ function auth(req, res, next) {
   }
 }
 function getUser(id) {
-  return db.prepare('SELECT id, email, name, telegram_id, telegram_username, telegram_bot_token, telegram_chat_id, created_at FROM users WHERE id = ?').get(id);
+  return db.get('SELECT id, email, name, telegram_id, telegram_username, telegram_bot_token, telegram_chat_id, created_at FROM users WHERE id = ?', id);
 }
+// Envuelve handlers async para que los errores lleguen como 500 en vez de colgar la petición
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(e => {
+  console.error(e);
+  if (!res.headersSent) res.status(500).json({ error: 'Error interno: ' + e.message });
+});
+
 async function tgApi(token, method, body, isForm = false) {
   const url = `https://api.telegram.org/bot${token}/${method}`;
   const opts = { method: 'POST' };
@@ -141,28 +170,29 @@ async function tgDownloadUrl(token, fileId) {
 }
 
 // ---------- Auth ----------
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', wrap(async (req, res) => {
   const { email, password, name } = req.body || {};
   if (!email || !password || password.length < 6)
     return res.status(400).json({ error: 'Email y contraseña (mín. 6 caracteres) requeridos' });
-  const exists = db.prepare('SELECT id FROM users WHERE email = ?').get(email.toLowerCase());
+  const exists = await db.get('SELECT id FROM users WHERE email = ?', email.toLowerCase());
   if (exists) return res.status(400).json({ error: 'Ese email ya está registrado' });
   const hash = await bcrypt.hash(password, 10);
-  const info = db.prepare('INSERT INTO users (email, password_hash, name) VALUES (?, ?, ?)').run(email.toLowerCase(), hash, name || '');
-  const user = getUser(info.lastInsertRowid);
+  const info = await db.run('INSERT INTO users (email, password_hash, name) VALUES (?, ?, ?)', email.toLowerCase(), hash, name || '');
+  const user = await getUser(info.lastInsertRowid);
   res.json({ token: signToken(user), user });
-});
-app.post('/api/auth/login', async (req, res) => {
+}));
+app.post('/api/auth/login', wrap(async (req, res) => {
   const { email, password } = req.body || {};
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get((email || '').toLowerCase());
+  const user = await db.get('SELECT * FROM users WHERE email = ?', (email || '').toLowerCase());
   if (!user || !(await bcrypt.compare(password || '', user.password_hash)))
     return res.status(401).json({ error: 'Email o contraseña incorrectos' });
-  const safe = getUser(user.id);
+  const safe = await getUser(user.id);
   res.json({ token: signToken(safe), user: safe });
-});
+}));
+
 // ---------- Login con Telegram (Login Widget) ----------
 // Verifica la firma HMAC que manda Telegram y crea/loguea el usuario sin contraseña.
-app.post('/api/auth/telegram', async (req, res) => {
+app.post('/api/auth/telegram', wrap(async (req, res) => {
   const { id, first_name, last_name, username, photo_url, auth_date, hash } = req.body || {};
   const LOGIN_BOT_TOKEN = process.env.TELEGRAM_LOGIN_BOT_TOKEN || '';
   if (!id || !hash || !auth_date) return res.status(400).json({ error: 'Datos de Telegram incompletos' });
@@ -179,32 +209,32 @@ app.post('/api/auth/telegram', async (req, res) => {
     const expected = crypto.createHmac('sha256', secret).update(check).digest('hex');
     if (expected !== hash) return res.status(401).json({ error: 'Firma de Telegram inválida' });
   }
-  let user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(String(id));
+  let user = await db.get('SELECT * FROM users WHERE telegram_id = ?', String(id));
   let isNew = false;
   if (!user) {
     const name = [first_name, last_name].filter(Boolean).join(' ') || 'Usuario de Telegram';
-    const info = db.prepare('INSERT INTO users (email, password_hash, name, telegram_id, telegram_username) VALUES (?, ?, ?, ?, ?)')
-      .run(`tg_${id}@telegram.local`, '', name, String(id), username || null);
-    user = db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
+    const info = await db.run('INSERT INTO users (email, password_hash, name, telegram_id, telegram_username) VALUES (?, ?, ?, ?, ?)',
+      `tg_${id}@telegram.local`, '', name, String(id), username || null);
+    user = await db.get('SELECT * FROM users WHERE id = ?', info.lastInsertRowid);
     isNew = true;
   }
-  const safe = getUser(user.id);
+  const safe = await getUser(user.id);
   res.json({ token: signToken(safe), user: safe, is_new: isNew });
-});
-app.get('/api/auth/me', auth, (req, res) => {
-  res.json({ user: getUser(req.user.id) });
-});
+}));
+app.get('/api/auth/me', auth, wrap(async (req, res) => {
+  res.json({ user: await getUser(req.user.id) });
+}));
 
 // ---------- Configuración de Telegram (auto-configurable desde el dispositivo) ----------
-app.get('/api/telegram/status', auth, (req, res) => {
-  const u = getUser(req.user.id);
+app.get('/api/telegram/status', auth, wrap(async (req, res) => {
+  const u = await getUser(req.user.id);
   res.json({
     connected: !!(u.telegram_bot_token && u.telegram_chat_id),
     hasToken: !!u.telegram_bot_token,
     chatId: u.telegram_chat_id || null,
     mode: (u.telegram_bot_token && u.telegram_chat_id) ? 'telegram' : 'local-demo'
   });
-});
+}));
 app.post('/api/telegram/validate', auth, async (req, res) => {
   const { bot_token } = req.body || {};
   if (!bot_token) return res.status(400).json({ error: 'Falta el token del bot' });
@@ -215,9 +245,9 @@ app.post('/api/telegram/validate', auth, async (req, res) => {
     res.status(400).json({ error: e.message });
   }
 });
-app.post('/api/telegram/find-chat', auth, async (req, res) => {
+app.post('/api/telegram/find-chat', auth, wrap(async (req, res) => {
   const { bot_token } = req.body || {};
-  const token = (bot_token || getUser(req.user.id).telegram_bot_token || '').trim();
+  const token = (bot_token || (await getUser(req.user.id)).telegram_bot_token || '').trim();
   if (!token) return res.status(400).json({ error: 'Primero guardá el token del bot' });
   try {
     const updates = await tgApi(token, 'getUpdates');
@@ -231,22 +261,22 @@ app.post('/api/telegram/find-chat', auth, async (req, res) => {
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
-});
-app.put('/api/telegram/config', auth, (req, res) => {
+}));
+app.put('/api/telegram/config', auth, wrap(async (req, res) => {
   const { bot_token, chat_id } = req.body || {};
   if (!bot_token || !chat_id) return res.status(400).json({ error: 'Token y Chat ID requeridos' });
-  db.prepare('UPDATE users SET telegram_bot_token = ?, telegram_chat_id = ? WHERE id = ?').run(bot_token.trim(), String(chat_id).trim(), req.user.id);
+  await db.run('UPDATE users SET telegram_bot_token = ?, telegram_chat_id = ? WHERE id = ?', bot_token.trim(), String(chat_id).trim(), req.user.id);
   res.json({ ok: true });
-});
-app.delete('/api/telegram/config', auth, (req, res) => {
-  db.prepare('UPDATE users SET telegram_bot_token = NULL, telegram_chat_id = NULL WHERE id = ?').run(req.user.id);
+}));
+app.delete('/api/telegram/config', auth, wrap(async (req, res) => {
+  await db.run('UPDATE users SET telegram_bot_token = NULL, telegram_chat_id = NULL WHERE id = ?', req.user.id);
   res.json({ ok: true });
-});
+}));
 
 // ---------- Fotos ----------
-app.post('/api/photos/upload', auth, upload.single('file'), async (req, res) => {
+app.post('/api/photos/upload', auth, upload.single('file'), wrap(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No se envió ningún archivo' });
-  const user = getUser(req.user.id);
+  const user = await getUser(req.user.id);
   const isVideo = req.file.mimetype.startsWith('video/');
   const isPhoto = req.file.mimetype.startsWith('image/');
   let takenAt = new Date().toISOString();
@@ -284,16 +314,16 @@ app.post('/api/photos/upload', auth, upload.single('file'), async (req, res) => 
     localPath = path.join(UPLOAD_DIR, safeName);
     fs.writeFileSync(localPath, req.file.buffer);
   }
-  const info = db.prepare(`INSERT INTO photos (user_id, telegram_file_id, telegram_file_unique_id, file_type, mime, filename, size, taken_at, latitude, longitude, local_path)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+  const info = await db.run(`INSERT INTO photos (user_id, telegram_file_id, telegram_file_unique_id, file_type, mime, filename, size, taken_at, latitude, longitude, local_path)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     req.user.id, telegramFileId, telegramUnique, isVideo ? 'video' : 'photo',
     req.file.mimetype, req.file.originalname, req.file.size, takenAt, lat, lon, localPath
   );
-  const photo = db.prepare('SELECT * FROM photos WHERE id = ?').get(info.lastInsertRowid);
+  const photo = await db.get('SELECT * FROM photos WHERE id = ?', info.lastInsertRowid);
   res.json({ photo });
-});
+}));
 
-app.get('/api/photos', auth, (req, res) => {
+app.get('/api/photos', auth, wrap(async (req, res) => {
   const { trashed, favorite, album, search } = req.query;
   let sql = 'SELECT * FROM photos WHERE user_id = ?';
   const params = [req.user.id];
@@ -309,18 +339,18 @@ app.get('/api/photos', auth, (req, res) => {
     params.push(`%${search}%`, search);
   }
   sql += ' ORDER BY taken_at DESC, id DESC';
-  const photos = db.prepare(sql).all(...params);
+  const photos = await db.all(sql, ...params);
   // adjuntar álbumes de cada foto
-  const albumRows = db.prepare('SELECT pa.photo_id, a.id AS album_id, a.name FROM photo_albums pa JOIN albums a ON a.id = pa.album_id WHERE pa.photo_id IN (SELECT id FROM photos WHERE user_id = ?)').all(req.user.id);
+  const albumRows = await db.all('SELECT pa.photo_id, a.id AS album_id, a.name FROM photo_albums pa JOIN albums a ON a.id = pa.album_id WHERE pa.photo_id IN (SELECT id FROM photos WHERE user_id = ?)', req.user.id);
   const byPhoto = {};
   for (const r of albumRows) { (byPhoto[r.photo_id] = byPhoto[r.photo_id] || []).push({ id: r.album_id, name: r.name }); }
   res.json({ photos: photos.map(p => ({ ...p, albums: byPhoto[p.id] || [] })) });
-});
+}));
 
-app.get('/api/photos/:id/file', auth, async (req, res) => {
-  const photo = db.prepare('SELECT * FROM photos WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+app.get('/api/photos/:id/file', auth, wrap(async (req, res) => {
+  const photo = await db.get('SELECT * FROM photos WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
   if (!photo) return res.status(404).json({ error: 'Foto no encontrada' });
-  const user = getUser(req.user.id);
+  const user = await getUser(req.user.id);
   try {
     if (photo.telegram_file_id && user.telegram_bot_token) {
       const url = await tgDownloadUrl(user.telegram_bot_token, photo.telegram_file_id);
@@ -329,7 +359,7 @@ app.get('/api/photos/:id/file', auth, async (req, res) => {
       res.setHeader('Content-Type', photo.mime || 'application/octet-stream');
       res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(photo.filename)}"`);
       if (r.headers.get('content-length')) res.setHeader('Content-Length', r.headers.get('content-length'));
-      return r.body.pipe(res);
+      return Readable.fromWeb(r.body).pipe(res);
     }
     if (photo.local_path && fs.existsSync(photo.local_path)) {
       res.setHeader('Content-Type', photo.mime || 'application/octet-stream');
@@ -340,45 +370,41 @@ app.get('/api/photos/:id/file', auth, async (req, res) => {
   } catch (e) {
     return res.status(502).json({ error: e.message });
   }
-});
+}));
 
-app.patch('/api/photos/:id/favorite', auth, (req, res) => {
-  const photo = db.prepare('SELECT * FROM photos WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+app.patch('/api/photos/:id/favorite', auth, wrap(async (req, res) => {
+  const photo = await db.get('SELECT * FROM photos WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
   if (!photo) return res.status(404).json({ error: 'No encontrada' });
-  db.prepare('UPDATE photos SET is_favorite = ? WHERE id = ?').run(photo.is_favorite ? 0 : 1, photo.id);
+  await db.run('UPDATE photos SET is_favorite = ? WHERE id = ?', photo.is_favorite ? 0 : 1, photo.id);
   res.json({ ok: true, is_favorite: photo.is_favorite ? 0 : 1 });
-});
-app.delete('/api/photos/:id', auth, (req, res) => {
-  const photo = db.prepare('SELECT * FROM photos WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+}));
+app.delete('/api/photos/:id', auth, wrap(async (req, res) => {
+  const photo = await db.get('SELECT * FROM photos WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
   if (!photo) return res.status(404).json({ error: 'No encontrada' });
   if (!photo.is_trashed) {
-    db.prepare('UPDATE photos SET is_trashed = 1, trashed_at = datetime(\'now\') WHERE id = ?').run(photo.id);
+    await db.run("UPDATE photos SET is_trashed = 1, trashed_at = datetime('now') WHERE id = ?", photo.id);
     return res.json({ ok: true, trashed: true });
   }
-  // Eliminación permanente (también borra de Telegram si es posible)
-  const user = getUser(req.user.id);
-  if (photo.telegram_file_id && user.telegram_bot_token) {
-    tgApi(user.telegram_bot_token, 'deleteMessage', { chat_id: user.telegram_chat_id, message_id: 0 }).catch(() => {});
-  }
+  // Eliminación permanente
   if (photo.local_path && fs.existsSync(photo.local_path)) fs.unlinkSync(photo.local_path);
-  db.prepare('DELETE FROM photos WHERE id = ?').run(photo.id);
+  await db.run('DELETE FROM photos WHERE id = ?', photo.id);
   res.json({ ok: true, deleted: true });
-});
-app.post('/api/photos/:id/restore', auth, (req, res) => {
-  db.prepare('UPDATE photos SET is_trashed = 0, trashed_at = NULL WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+}));
+app.post('/api/photos/:id/restore', auth, wrap(async (req, res) => {
+  await db.run('UPDATE photos SET is_trashed = 0, trashed_at = NULL WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
   res.json({ ok: true });
-});
-app.post('/api/photos/:id/share', auth, (req, res) => {
-  const photo = db.prepare('SELECT * FROM photos WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+}));
+app.post('/api/photos/:id/share', auth, wrap(async (req, res) => {
+  const photo = await db.get('SELECT * FROM photos WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
   if (!photo) return res.status(404).json({ error: 'No encontrada' });
   const token = crypto.randomBytes(16).toString('hex');
-  db.prepare('INSERT INTO shares (photo_id, token) VALUES (?, ?)').run(photo.id, token);
+  await db.run('INSERT INTO shares (photo_id, token) VALUES (?, ?)', photo.id, token);
   res.json({ ok: true, url: `${req.protocol}://${req.get('host')}/share/${token}` });
-});
-app.get('/api/share/:token', async (req, res) => {
-  const share = db.prepare('SELECT s.*, p.* FROM shares s JOIN photos p ON p.id = s.photo_id WHERE s.token = ?').get(req.params.token);
+}));
+app.get('/api/share/:token', wrap(async (req, res) => {
+  const share = await db.get('SELECT s.*, p.* FROM shares s JOIN photos p ON p.id = s.photo_id WHERE s.token = ?', req.params.token);
   if (!share) return res.status(404).json({ error: 'Enlace no válido' });
-  const owner = getUser(share.user_id);
+  const owner = await getUser(share.user_id);
   let fileUrl = null;
   try {
     if (share.telegram_file_id && owner.telegram_bot_token) fileUrl = await tgDownloadUrl(owner.telegram_bot_token, share.telegram_file_id);
@@ -387,49 +413,50 @@ app.get('/api/share/:token', async (req, res) => {
     filename: share.filename, mime: share.mime, taken_at: share.taken_at,
     fileUrl: fileUrl || `/api/photos/${share.id}/file?token=${signToken(owner)}`
   });
-});
+}));
 
 // ---------- Álbumes ----------
-app.get('/api/albums', auth, (req, res) => {
-  const albums = db.prepare(`SELECT a.*, COUNT(pa.photo_id) AS photo_count,
+app.get('/api/albums', auth, wrap(async (req, res) => {
+  const albums = await db.all(`SELECT a.*, COUNT(pa.photo_id) AS photo_count,
     (SELECT p.telegram_file_id FROM photos p JOIN photo_albums x ON x.photo_id = p.id WHERE x.album_id = a.id LIMIT 1) AS cover_tg,
     (SELECT p.id FROM photos p JOIN photo_albums x ON x.photo_id = p.id WHERE x.album_id = a.id LIMIT 1) AS cover_id
-    FROM albums a LEFT JOIN photo_albums pa ON pa.album_id = a.id WHERE a.user_id = ? GROUP BY a.id ORDER BY a.created_at DESC`).all(req.user.id);
+    FROM albums a LEFT JOIN photo_albums pa ON pa.album_id = a.id WHERE a.user_id = ? GROUP BY a.id ORDER BY a.created_at DESC`, req.user.id);
   res.json({ albums });
-});
-app.post('/api/albums', auth, (req, res) => {
+}));
+app.post('/api/albums', auth, wrap(async (req, res) => {
   const { name } = req.body || {};
   if (!name) return res.status(400).json({ error: 'Nombre requerido' });
-  const info = db.prepare('INSERT INTO albums (user_id, name) VALUES (?, ?)').run(req.user.id, name);
-  res.json({ album: db.prepare('SELECT * FROM albums WHERE id = ?').get(info.lastInsertRowid) });
-});
-app.delete('/api/albums/:id', auth, (req, res) => {
-  db.prepare('DELETE FROM albums WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+  const info = await db.run('INSERT INTO albums (user_id, name) VALUES (?, ?)', req.user.id, name);
+  res.json({ album: await db.get('SELECT * FROM albums WHERE id = ?', info.lastInsertRowid) });
+}));
+app.delete('/api/albums/:id', auth, wrap(async (req, res) => {
+  await db.run('DELETE FROM albums WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
   res.json({ ok: true });
-});
-app.post('/api/albums/:id/photos', auth, (req, res) => {
+}));
+app.post('/api/albums/:id/photos', auth, wrap(async (req, res) => {
   const { photo_ids } = req.body || {};
-  const album = db.prepare('SELECT * FROM albums WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+  const album = await db.get('SELECT * FROM albums WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
   if (!album) return res.status(404).json({ error: 'Álbum no encontrado' });
-  const stmt = db.prepare('INSERT OR IGNORE INTO photo_albums (photo_id, album_id) VALUES (?, ?)');
   for (const pid of photo_ids || []) {
-    const p = db.prepare('SELECT id FROM photos WHERE id = ? AND user_id = ?').get(pid, req.user.id);
-    if (p) stmt.run(p.id, album.id);
+    const p = await db.get('SELECT id FROM photos WHERE id = ? AND user_id = ?', pid, req.user.id);
+    if (p) await db.run('INSERT OR IGNORE INTO photo_albums (photo_id, album_id) VALUES (?, ?)', p.id, album.id);
   }
   res.json({ ok: true });
-});
+}));
 
 // ---------- Estadísticas ----------
-app.get('/api/stats', auth, (req, res) => {
-  const total = db.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(size),0) AS s FROM photos WHERE user_id = ? AND is_trashed = 0').get(req.user.id);
-  const favs = db.prepare('SELECT COUNT(*) AS c FROM photos WHERE user_id = ? AND is_favorite = 1 AND is_trashed = 0').get(req.user.id);
-  const trash = db.prepare('SELECT COUNT(*) AS c FROM photos WHERE user_id = ? AND is_trashed = 1').get(req.user.id);
-  const albums = db.prepare('SELECT COUNT(*) AS c FROM albums WHERE user_id = ?').get(req.user.id);
-  const places = db.prepare('SELECT COUNT(DISTINCT ROUND(latitude,1) || \',\' || ROUND(longitude,1)) AS c FROM photos WHERE user_id = ? AND latitude IS NOT NULL').get(req.user.id);
+app.get('/api/stats', auth, wrap(async (req, res) => {
+  const total = await db.get('SELECT COUNT(*) AS c, COALESCE(SUM(size),0) AS s FROM photos WHERE user_id = ? AND is_trashed = 0', req.user.id);
+  const favs = await db.get('SELECT COUNT(*) AS c FROM photos WHERE user_id = ? AND is_favorite = 1 AND is_trashed = 0', req.user.id);
+  const trash = await db.get('SELECT COUNT(*) AS c FROM photos WHERE user_id = ? AND is_trashed = 1', req.user.id);
+  const albums = await db.get('SELECT COUNT(*) AS c FROM albums WHERE user_id = ?', req.user.id);
+  const places = await db.get("SELECT COUNT(DISTINCT ROUND(latitude,1) || ',' || ROUND(longitude,1)) AS c FROM photos WHERE user_id = ? AND latitude IS NOT NULL", req.user.id);
   res.json({ total_photos: total.c, total_bytes: total.s, favorites: favs.c, trash: trash.c, albums: albums.c, places: places.c });
-});
+}));
 
 // SPA fallback
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
-app.listen(PORT, '0.0.0.0', () => console.log(`📸 TeleFotos corriendo en http://localhost:${PORT}`));
+initDb()
+  .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`📸 TeleFotos corriendo en http://localhost:${PORT}`)))
+  .catch(e => { console.error('No se pudo conectar a la base de datos:', e); process.exit(1); });

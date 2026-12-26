@@ -83,3 +83,16 @@ telefotos/
 - Cambiá `JWT_SECRET` en `server.js` (o usá variable de entorno)
 - Servilo con HTTPS (necesario para PWA en producción) — ej. `npx serve`, Caddy, o un VPS con Nginx
 - Los tokens de bot se guardan en la base local; para mayor seguridad, cifralos con una clave de servidor
+
+## ☁️ Publicar gratis (Render + Turso)
+
+Variables de entorno que hay que cargar en Render (Environment):
+
+| Variable | Qué es |
+|---|---|
+| `TURSO_DATABASE_URL` | La Database URL de Turso (empieza con `libsql://`) |
+| `TURSO_AUTH_TOKEN` | El token que creaste en Turso (secreto) |
+| `JWT_SECRET` | Una clave larga inventada por vos (secreta) |
+| `TELEGRAM_LOGIN_BOT_TOKEN` | Token del bot de login (secreto, opcional) |
+
+Si `TURSO_DATABASE_URL` no está, la app usa un archivo local en `data/`.
