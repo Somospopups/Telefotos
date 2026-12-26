@@ -1,4 +1,4 @@
-const VERSION = 'v003 · 26/12/2026';
+const VERSION = 'v004 · 26/12/2026';
 /* TeleFotos - Frontend (PWA) */
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -335,32 +335,45 @@ function openTelegramWizard() {
 /* ============ LOGIN CON TELEGRAM ============ */
 $('#tg-login-btn').onclick = () => CONFIG.telegramLoginBot ? openTelegramLoginModal() : openTelegramSetupModal();
 
-function openTelegramLoginModal() {
+let tgLoginTimer = null;
+async function openTelegramLoginModal() {
+  clearInterval(tgLoginTimer);
   showModal(`
     <h3>✈️ Entrar con Telegram</h3>
-    <p class="desc">Tocá el botón y confirmá con tu cuenta de Telegram. Sin contraseña, sin registro.</p>
-    <div id="tg-widget-slot" style="display:flex;justify-content:center;padding:10px 0"></div>
+    <p class="desc">1. Tocá el botón de abajo.<br>2. En Telegram tocá <b>Iniciar</b>.<br>3. Volvé a TeleFotos: entrás solo.</p>
+    <div id="tg-link-slot" style="display:flex;justify-content:center;padding:8px 0"></div>
+    <p class="desc" id="tg-status">Preparando…</p>
     <div class="row"><button class="btn btn-outline" id="tg-cancel">Cancelar</button></div>
   `);
-  const s = document.createElement('script');
-  s.async = true;
-  s.src = 'https://telegram.org/js/telegram-widget.js?22';
-  s.setAttribute('data-telegram-login', CONFIG.telegramLoginBot);
-  s.setAttribute('data-size', 'large');
-  s.setAttribute('data-radius', '12');
-  s.setAttribute('data-onauth', 'onTelegramAuth');
-  s.setAttribute('data-request-access', 'write');
-  $('#tg-widget-slot').appendChild(s);
-  $('#tg-cancel').onclick = closeModal;
-}
-window.onTelegramAuth = async (tgUser) => {
+  $('#tg-cancel').onclick = () => { clearInterval(tgLoginTimer); closeModal(); };
   try {
-    const data = await api('/api/auth/telegram', { method: 'POST', body: JSON.stringify(tgUser) });
-    token = data.token; localStorage.setItem('tf_token', token);
-    closeModal();
-    enterApp(data.user, { welcome: data.is_new });
-  } catch (e) { alert('Error al entrar con Telegram: ' + e.message); }
-};
+    const s = await api('/api/auth/telegram/start', { method: 'POST' });
+    $('#tg-link-slot').innerHTML = `<a href="${s.url}" target="_blank" rel="noopener" style="display:inline-block;padding:14px 26px;border-radius:14px;background:#2AABEE;color:#fff;font-weight:600;text-decoration:none">✈️ Abrir Telegram</a>`;
+    $('#tg-status').textContent = 'Esperando que toques Iniciar en Telegram…';
+    const started = Date.now();
+    tgLoginTimer = setInterval(async () => {
+      if (Date.now() - started > 180000) {
+        clearInterval(tgLoginTimer);
+        $('#tg-status').textContent = 'Se venció el tiempo. Probá de nuevo.';
+        return;
+      }
+      try {
+        const r = await api('/api/auth/telegram/poll/' + s.nonce);
+        if (r.status === 'ok') {
+          clearInterval(tgLoginTimer);
+          token = r.token; localStorage.setItem('tf_token', token);
+          closeModal();
+          enterApp(r.user, { welcome: r.is_new });
+        }
+      } catch (e) {
+        clearInterval(tgLoginTimer);
+        $('#tg-status').textContent = 'Error: ' + e.message;
+      }
+    }, 2000);
+  } catch (e) {
+    $('#tg-status').textContent = 'Error: ' + e.message;
+  }
+}
 
 function openTelegramSetupModal() {
   showModal(`
