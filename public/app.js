@@ -1,4 +1,4 @@
-const VERSION = 'v005 · 26/12/2026';
+const VERSION = 'v006 · 26/12/2026';
 /* TeleFotos - Frontend (PWA) */
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -11,11 +11,6 @@ let currentAlbumId = null;
 let authMode = 'login';
 
 const API = '';
-/* ===== Configuración =====
-   Usuario del bot de LOGIN (sin @). Se crea con @BotFather y se registra el
-   dominio con /setdomain. El token va en la variable de entorno
-   TELEGRAM_LOGIN_BOT_TOKEN del servidor. Vacío = mostrar guía de activación. */
-const CONFIG = { telegramLoginBot: 'TeleFotosLoginBot' };
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (token) headers['Authorization'] = 'Bearer ' + token;
@@ -73,7 +68,7 @@ function enterApp(user, opts = {}) {
 function showWelcomeModal() {
   showModal(`
     <h3>🎉 ¡Bienvenido a TeleFotos!</h3>
-    <p class="desc">Ya entrás sin contraseña. Último paso para el almacenamiento infinito: conectá <b>tu</b> bot de Telegram (gratis, 2 minutos).</p>
+    <p class="desc">Ya entrás sin contraseña. Último paso para el almacenamiento infinito: conectá <b>tu</b> Telegram con tu número (gratis, 1 minuto).</p>
     <div class="row"><button class="btn btn-outline" id="w-later">Después</button><button class="btn btn-fill" id="w-connect">🔌 Conectar mi bot</button></div>
   `);
   $('#w-later').onclick = closeModal;
@@ -86,7 +81,7 @@ async function updateStorageBox() {
   try {
     const [stats, tg] = await Promise.all([api('/api/stats'), api('/api/telegram/status')]);
     $('#storage-box').innerHTML = `<b>${stats.total_photos} fotos</b> · ${fmtSize(stats.total_bytes)}<br>` +
-      (tg.connected ? '☁️ Guardado en <b>Telegram</b>' : '💾 Modo demo local<br><span style="font-size:11px">Conectá tu bot en Ajustes</span>');
+      (tg.connected ? '☁️ Guardado en <b>Telegram</b>' : '💾 Modo demo local<br><span style="font-size:11px">Conectá tu Telegram en Ajustes</span>');
   } catch { /* noop */ }
 }
 
@@ -281,7 +276,7 @@ async function renderSettings() {
           ? 'Tus fotos nuevas se guardan en tu Telegram. Las anteriores en modo local siguen disponibles.'
           : 'Estás probando sin bot: las fotos se guardan en el servidor. Conectá tu bot gratis (2 minutos) para tener almacenamiento infinito real.'}
       </p>
-      <button class="btn btn-fill" id="tg-setup">${tg.connected ? 'Cambiar / Reconectar bot' : '🔌 Conectar mi bot de Telegram'}</button>
+      <button class="btn btn-fill" id="tg-setup">${tg.connected ? 'Cambiar cuenta de Telegram' : '🔌 Conectar mi Telegram'}</button>
       ${tg.connected ? '<button class="btn btn-outline" id="tg-disconnect" style="margin-top:10px;width:100%">Desconectar</button>' : ''}
     </div>
     <div style="border:1px solid var(--border);border-radius:16px;padding:24px">
@@ -298,95 +293,97 @@ async function renderSettings() {
 }
 
 function openTelegramWizard() {
+  tgPhoneFlow(() => { renderSettings(); updateStorageBox(); showModal(`<h3>🎉 ¡Listo!</h3><p class="desc">Tus fotos nuevas ya se guardan en tu Telegram.</p><div class="row"><button class="btn btn-fill" id="tg-ok">Genial</button></div>`); $('#tg-ok').onclick = closeModal; });
+}
+
+/* TeleFotos - Frontend (PWA) */
+/* ============ CONEXIÓN CON TELEGRAM (número de teléfono) ============ */
+// Flujo: número -> código que llega a la app de Telegram -> contraseña 2FA (si la tenés).
+// Las fotos se guardan en "Mensajes guardados" de TU cuenta. No hace falta crear bots ni tokens.
+function tgPhoneFlow(onDone) {
   showModal(`
-    <h3>🔌 Conectar tu bot de Telegram</h3>
-    <p class="desc">Gratis y tarda 2 minutos. Tu bot es tu "disco duro" infinito: cada foto se guarda como mensaje en tu chat con el bot.</p>
-    <div class="step"><span class="step-num">1</span><span>Abrí Telegram y escribile a <code>@BotFather</code></span></div>
-    <div class="step"><span class="step-num">2</span><span>Enviá <code>/newbot</code>, elegí un nombre y un usuario que termine en <code>bot</code></span></div>
-    <div class="step"><span class="step-num">3</span><span>BotFather te da un <b>token</b>. Pegalo acá abajo:</span></div>
-    <div class="field"><label>Token del bot</label><input id="wiz-token" type="text" placeholder="123456:ABC-DEF..."></div>
-    <div id="wiz-msg"></div>
-    <div class="row"><button class="btn btn-outline" id="wiz-cancel">Cancelar</button><button class="btn btn-fill" id="wiz-validate">Validar token</button></div>
-  `);
-  $('#wiz-cancel').onclick = closeModal;
-  $('#wiz-validate').onclick = async () => {
-    const botToken = $('#wiz-token').value.trim();
-    const msg = $('#wiz-msg');
-    msg.innerHTML = '⏳ Validando…';
+    <h3>✈️ Conectar con Telegram</h3>
+    <p class="desc">Escribí tu número de Telegram. Te va a llegar un código <b>dentro de la app de Telegram</b>.</p>
+    <label class="field-label">Número con código de país</label>
+    <input id="tg-phone" type="tel" placeholder="+5493511234567" autocomplete="tel" style="width:100%">
+    <p class="desc" id="tg-status"></p>
+    <div class="row">
+      <button class="btn btn-outline" id="tg-cancel">Cancelar</button>
+      <button class="btn btn-fill" id="tg-send">Enviar código</button>
+    </div>`);
+  $('#tg-cancel').onclick = closeModal;
+  let phone = '', lastCode = '';
+  const status = (html, cls) => { $('#tg-status').innerHTML = cls ? `<span class="${cls}">${html}</span>` : html; };
+
+  const askCode = () => {
+    showModal(`
+      <h3>✈️ Escribí el código</h3>
+      <p class="desc">Te llegó un código de 5 dígitos en la app de Telegram (chat "Telegram").</p>
+      <input id="tg-code" inputmode="numeric" maxlength="6" placeholder="12345" style="width:100%;font-size:22px;letter-spacing:6px;text-align:center">
+      <p class="desc" id="tg-status"></p>
+      <div class="row">
+        <button class="btn btn-outline" id="tg-cancel">Cancelar</button>
+        <button class="btn btn-fill" id="tg-verify">Confirmar</button>
+      </div>`);
+    $('#tg-cancel').onclick = closeModal;
+    $('#tg-verify').onclick = () => verify($('#tg-code').value.trim());
+    setTimeout(() => $('#tg-code') && $('#tg-code').focus(), 50);
+  };
+
+  const askPassword = () => {
+    showModal(`
+      <h3>🔐 Contraseña de dos pasos</h3>
+      <p class="desc">Tu cuenta tiene verificación en dos pasos. Escribí la contraseña de Telegram.</p>
+      <input id="tg-pass" type="password" style="width:100%">
+      <p class="desc" id="tg-status"></p>
+      <div class="row">
+        <button class="btn btn-outline" id="tg-cancel">Cancelar</button>
+        <button class="btn btn-fill" id="tg-verify">Confirmar</button>
+      </div>`);
+    $('#tg-cancel').onclick = closeModal;
+    $('#tg-verify').onclick = () => verify(lastCode, $('#tg-pass').value);
+  };
+
+  const verify = async (code, password) => {
+    const btn = $('#tg-verify'); if (btn) btn.disabled = true;
+    if (code) lastCode = code;
+    status('Conectando…');
     try {
-      const v = await api('/api/telegram/validate', { method: 'POST', body: JSON.stringify({ bot_token: botToken }) });
-      msg.innerHTML = `<div class="status-ok">✅ Bot encontrado: @${esc(v.bot.username)}</div>
-        <div class="step" style="margin-top:14px"><span class="step-num">4</span><span>Abrí tu bot en Telegram y mandale <code>/start</code></span></div>
-        <div class="row"><button class="btn btn-fill" id="wiz-find">🔍 Detectar mi Chat ID</button></div>`;
-      $('#wiz-find').onclick = async () => {
-        msg.innerHTML += '<div style="margin-top:10px">⏳ Buscando…</div>';
-        try {
-          const f = await api('/api/telegram/find-chat', { method: 'POST', body: JSON.stringify({ bot_token: botToken }) });
-          await api('/api/telegram/config', { method: 'PUT', body: JSON.stringify({ bot_token: botToken, chat_id: f.chat_id }) });
-          msg.innerHTML = `<div class="status-ok">🎉 ¡Listo! Chat ID: ${esc(f.chat_id)}. Tus fotos ya se guardan en Telegram.</div>
-            <div class="row"><button class="btn btn-fill" id="wiz-done">Empezar a usar TeleFotos</button></div>`;
-          $('#wiz-done').onclick = () => { closeModal(); renderSettings(); updateStorageBox(); };
-        } catch (e) { msg.innerHTML += `<div class="status-err">${esc(e.message)}</div>`; }
-      };
-    } catch (e) { msg.innerHTML = `<div class="status-err">${esc(e.message)}</div>`; }
+      const r = await api('/api/tg/verify', { method: 'POST', body: JSON.stringify({ phone, code, password }) });
+      if (r.need_password) { askPassword(); return; }
+      closeModal();
+      onDone(r);
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      status(esc(e.message), 'status-err');
+    }
+  };
+
+  $('#tg-send').onclick = async () => {
+    phone = $('#tg-phone').value.trim();
+    const btn = $('#tg-send'); btn.disabled = true;
+    status('Enviando código…');
+    try {
+      await api('/api/tg/send-code', { method: 'POST', body: JSON.stringify({ phone }) });
+      askCode();
+      // Al confirmar el código, el flujo usa la misma variable "phone" y el código del input.
+      const oldVerify = $('#tg-verify');
+      oldVerify.onclick = () => verify($('#tg-code').value.trim());
+    } catch (e) {
+      btn.disabled = false;
+      status(esc(e.message), 'status-err');
+    }
   };
 }
 
-/* ============ LOGIN CON TELEGRAM ============ */
-$('#tg-login-btn').onclick = () => CONFIG.telegramLoginBot ? openTelegramLoginModal() : openTelegramSetupModal();
-
-let tgLoginTimer = null;
-async function openTelegramLoginModal() {
-  clearInterval(tgLoginTimer);
-  showModal(`
-    <h3>✈️ Entrar con Telegram</h3>
-    <p class="desc">1. Tocá el botón de abajo.<br>2. En Telegram tocá <b>Iniciar</b>.<br>3. Volvé a TeleFotos: entrás solo.</p>
-    <div id="tg-link-slot" style="display:flex;justify-content:center;padding:8px 0"></div>
-    <p class="desc" id="tg-status">Preparando…</p>
-    <div class="row"><button class="btn btn-outline" id="tg-cancel">Cancelar</button></div>
-  `);
-  $('#tg-cancel').onclick = () => { clearInterval(tgLoginTimer); closeModal(); };
-  try {
-    const s = await api('/api/auth/telegram/start', { method: 'POST' });
-    $('#tg-link-slot').innerHTML = `<a href="${s.url}" target="_blank" rel="noopener" style="display:inline-block;padding:14px 26px;border-radius:14px;background:#2AABEE;color:#fff;font-weight:600;text-decoration:none">✈️ Abrir Telegram</a>`;
-    $('#tg-status').textContent = 'Esperando que toques Iniciar en Telegram…';
-    const started = Date.now();
-    tgLoginTimer = setInterval(async () => {
-      if (Date.now() - started > 180000) {
-        clearInterval(tgLoginTimer);
-        $('#tg-status').textContent = 'Se venció el tiempo. Probá de nuevo.';
-        return;
-      }
-      try {
-        const r = await api('/api/auth/telegram/poll/' + s.nonce);
-        if (r.status === 'ok') {
-          clearInterval(tgLoginTimer);
-          token = r.token; localStorage.setItem('tf_token', token);
-          closeModal();
-          enterApp(r.user, { welcome: r.is_new });
-        }
-      } catch (e) {
-        clearInterval(tgLoginTimer);
-        $('#tg-status').textContent = 'Error: ' + e.message;
-      }
-    }, 2000);
-  } catch (e) {
-    $('#tg-status').textContent = 'Error: ' + e.message;
-  }
+function finishTelegramLogin(r) {
+  // Login completo: si es la primera vez, entra directo a la app.
+  if (r.token) { token = r.token; localStorage.setItem('tf_token', token); enterApp(r.user, { welcome: r.is_new }); }
 }
 
-function openTelegramSetupModal() {
-  showModal(`
-    <h3>✈️ Activar "Continuar con Telegram"</h3>
-    <p class="desc">Falta un paso único del administrador (2 minutos, una sola vez):</p>
-    <div class="step"><span class="step-num">1</span><span>Creá un bot de login con <code>@BotFather</code> → <code>/newbot</code></span></div>
-    <div class="step"><span class="step-num">2</span><span>En BotFather: <code>/setdomain</code> → elegí tu bot → escribí el dominio de la app</span></div>
-    <div class="step"><span class="step-num">3</span><span>Poné el usuario del bot en <code>CONFIG.telegramLoginBot</code> (en <code>public/app.js</code>) y su token en la variable <code>TELEGRAM_LOGIN_BOT_TOKEN</code> del servidor</span></div>
-    <p class="desc">Mientras tanto podés entrar con email y contraseña 👇</p>
-    <div class="row"><button class="btn btn-fill" id="setup-ok">Entendido</button></div>
-  `);
-  $('#setup-ok').onclick = closeModal;
-}
+$('#tg-login-btn').onclick = () => tgPhoneFlow(r => {
+  if (r.token) finishTelegramLogin(r);
+});
 
 /* ============ MODAL ============ */
 function showModal(html) { $('#modal-box').innerHTML = html; $('#modal-back').classList.remove('hidden'); }

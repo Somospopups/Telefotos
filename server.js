@@ -12,6 +12,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const { createClient } = require('@libsql/client');
+const tg = require('./tgstore');
 
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'telefotos-secret-cambiar-en-produccion';
@@ -97,6 +98,7 @@ async function initDb() {
   const cols = (await db.all('PRAGMA table_info(users)')).map(c => c.name);
   if (!cols.includes('telegram_id')) await db.exec('ALTER TABLE users ADD COLUMN telegram_id TEXT');
   if (!cols.includes('telegram_username')) await db.exec('ALTER TABLE users ADD COLUMN telegram_username TEXT');
+  if (!cols.includes('telegram_session')) await db.exec('ALTER TABLE users ADD COLUMN telegram_session TEXT');
   await db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(telegram_id)');
 }
 
@@ -228,11 +230,13 @@ app.get('/api/auth/me', auth, wrap(async (req, res) => {
 // ---------- Configuración de Telegram (auto-configurable desde el dispositivo) ----------
 app.get('/api/telegram/status', auth, wrap(async (req, res) => {
   const u = await getUser(req.user.id);
+  const s = await db.get('SELECT telegram_session FROM users WHERE id = ?', req.user.id);
+  const mt = !!(s && s.telegram_session);
   res.json({
-    connected: !!(u.telegram_bot_token && u.telegram_chat_id),
+    connected: mt || !!(u.telegram_bot_token && u.telegram_chat_id),
     hasToken: !!u.telegram_bot_token,
     chatId: u.telegram_chat_id || null,
-    mode: (u.telegram_bot_token && u.telegram_chat_id) ? 'telegram' : 'local-demo'
+    mode: mt ? 'telegram' : ((u.telegram_bot_token && u.telegram_chat_id) ? 'telegram' : 'local-demo')
   });
 }));
 app.post('/api/telegram/validate', auth, async (req, res) => {
@@ -295,8 +299,16 @@ app.post('/api/photos/upload', auth, upload.single('file'), wrap(async (req, res
     } catch { /* sin EXIF, se usa fecha de subida */ }
   }
   let telegramFileId = null, telegramUnique = null, localPath = null;
+  const sessRow = await db.get('SELECT telegram_session FROM users WHERE id = ?', req.user.id);
+  const useMt = !!(sessRow && sessRow.telegram_session);
   const useTelegram = user.telegram_bot_token && user.telegram_chat_id;
-  if (useTelegram) {
+  if (useMt) {
+    try {
+      telegramFileId = 'mt:' + await tg.upload(req.user.id, sessRow.telegram_session, req.file.buffer, req.file.originalname, req.file.mimetype);
+    } catch (e) {
+      return res.status(502).json({ error: 'No se pudo guardar en tu Telegram: ' + e.message });
+    }
+  } else if (useTelegram) {
     try {
       let result;
       if (isPhoto) result = await tgUploadPhoto(user.telegram_bot_token, user.telegram_chat_id, req.file.buffer, req.file.originalname, req.file.mimetype);
@@ -352,6 +364,13 @@ app.get('/api/photos/:id/file', auth, wrap(async (req, res) => {
   if (!photo) return res.status(404).json({ error: 'Foto no encontrada' });
   const user = await getUser(req.user.id);
   try {
+    if (photo.telegram_file_id && photo.telegram_file_id.startsWith('mt:')) {
+      const sess = (await db.get('SELECT telegram_session FROM users WHERE id = ?', req.user.id)).telegram_session;
+      const buf = await tg.download(req.user.id, sess, photo.telegram_file_id.slice(3));
+      res.setHeader('Content-Type', photo.mime || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(photo.filename)}"`);
+      return res.send(buf);
+    }
     if (photo.telegram_file_id && user.telegram_bot_token) {
       const url = await tgDownloadUrl(user.telegram_bot_token, photo.telegram_file_id);
       const r = await fetch(url);
@@ -385,7 +404,13 @@ app.delete('/api/photos/:id', auth, wrap(async (req, res) => {
     await db.run("UPDATE photos SET is_trashed = 1, trashed_at = datetime('now') WHERE id = ?", photo.id);
     return res.json({ ok: true, trashed: true });
   }
-  // Eliminación permanente
+  // Eliminación permanente (también en el Telegram de la persona)
+  if (photo.telegram_file_id && photo.telegram_file_id.startsWith('mt:')) {
+    try {
+      const sess = (await db.get('SELECT telegram_session FROM users WHERE id = ?', req.user.id)).telegram_session;
+      await tg.remove(req.user.id, sess, photo.telegram_file_id.slice(3));
+    } catch (e) { console.error('borrar en Telegram:', e.message); }
+  }
   if (photo.local_path && fs.existsSync(photo.local_path)) fs.unlinkSync(photo.local_path);
   await db.run('DELETE FROM photos WHERE id = ?', photo.id);
   res.json({ ok: true, deleted: true });
@@ -407,7 +432,7 @@ app.get('/api/share/:token', wrap(async (req, res) => {
   const owner = await getUser(share.user_id);
   let fileUrl = null;
   try {
-    if (share.telegram_file_id && owner.telegram_bot_token) fileUrl = await tgDownloadUrl(owner.telegram_bot_token, share.telegram_file_id);
+    if (share.telegram_file_id && !share.telegram_file_id.startsWith('mt:') && owner.telegram_bot_token) fileUrl = await tgDownloadUrl(owner.telegram_bot_token, share.telegram_file_id);
   } catch { /* fallback local */ }
   res.json({
     filename: share.filename, mime: share.mime, taken_at: share.taken_at,
@@ -454,74 +479,57 @@ app.get('/api/stats', auth, wrap(async (req, res) => {
   res.json({ total_photos: total.c, total_bytes: total.s, favorites: favs.c, trash: trash.c, albums: albums.c, places: places.c });
 }));
 
-// ---------- Login con enlace de Telegram (sin widget) ----------
-// La app crea una sesión (nonce), abre el bot con ?start=nonce, y cuando el usuario toca Iniciar
-// el bot de login (por getUpdates) marca la sesión como lista. La app la consulta y entra.
-const loginSessions = new Map(); // nonce -> { status, token, user, is_new, expires }
-const LOGIN_BOT_USERNAME = process.env.TELEGRAM_LOGIN_BOT_USERNAME || 'TeleFotosLoginBot';
-function cleanupSessions() {
-  const now = Date.now();
-  for (const [k, v] of loginSessions) if (v.expires < now) loginSessions.delete(k);
-}
-app.post('/api/auth/telegram/start', (req, res) => {
-  cleanupSessions();
-  const nonce = crypto.randomBytes(16).toString('hex');
-  loginSessions.set(nonce, { status: 'pending', expires: Date.now() + 10 * 60 * 1000 });
-  res.json({ nonce, url: `https://t.me/${LOGIN_BOT_USERNAME}?start=${nonce}` });
-});
-app.get('/api/auth/telegram/poll/:nonce', (req, res) => {
-  const s = loginSessions.get(req.params.nonce);
-  if (!s) return res.status(404).json({ error: 'El enlace venció. Probá de nuevo.' });
-  if (s.status !== 'ok') return res.json({ status: 'pending' });
-  loginSessions.delete(req.params.nonce);
-  res.json({ status: 'ok', token: s.token, user: s.user, is_new: s.is_new });
-});
-async function handleLoginUpdate(u) {
-  const msg = u.message;
-  const botToken = process.env.TELEGRAM_LOGIN_BOT_TOKEN;
-  if (!msg || !msg.text || !msg.from) return;
-  const reply = (text) => tgApi(botToken, 'sendMessage', { chat_id: msg.chat.id, text }).catch(() => {});
-  const m = msg.text.match(/^\/start(?:@\w+)?\s+([a-f0-9]{16,64})$/);
-  if (!m) return reply('Para entrar a TeleFotos, volvé a la app y tocá "Entrar con Telegram".');
-  const s = loginSessions.get(m[1]);
-  if (!s || s.status !== 'pending') return reply('Este enlace venció. Volvé a TeleFotos y probá de nuevo.');
-  const from = msg.from;
-  let user = await db.get('SELECT * FROM users WHERE telegram_id = ?', String(from.id));
-  let isNew = false;
-  if (!user) {
-    const name = [from.first_name, from.last_name].filter(Boolean).join(' ') || 'Usuario de Telegram';
-    const info = await db.run('INSERT INTO users (email, password_hash, name, telegram_id, telegram_username) VALUES (?, ?, ?, ?, ?)',
-      `tg_${from.id}@telegram.local`, '', name, String(from.id), from.username || null);
-    user = await db.get('SELECT * FROM users WHERE id = ?', info.lastInsertRowid);
-    isNew = true;
-  }
-  const safe = await getUser(user.id);
-  s.status = 'ok';
-  s.user = safe;
-  s.is_new = isNew;
-  s.token = signToken(safe);
-  await reply('✅ Listo. Volvé a TeleFotos, ya estás adentro.');
-}
-let loginOffset = 0;
-async function pollLoginBot() {
-  const botToken = process.env.TELEGRAM_LOGIN_BOT_TOKEN;
-  if (!botToken) return setTimeout(pollLoginBot, 10000);
+// ---------- Login con número de Telegram (cuenta de la persona) ----------
+app.post('/api/tg/send-code', wrap(async (req, res) => {
+  if (!tg.configured()) return res.status(503).json({ error: 'Falta configurar TELEGRAM_API_ID y TELEGRAM_API_HASH en el servidor' });
+  const phone = String((req.body || {}).phone || '').replace(/[^\d+]/g, '');
+  if (!/^\+\d{8,15}$/.test(phone)) return res.status(400).json({ error: 'Escribí tu número con código de país, por ejemplo +5493511234567' });
   try {
-    const updates = await tgApi(botToken, 'getUpdates', { offset: loginOffset, timeout: 20, allowed_updates: ['message'] });
-    for (const u of updates) {
-      loginOffset = u.update_id + 1;
-      await handleLoginUpdate(u).catch(e => console.error('login update:', e.message));
-    }
+    await tg.sendCode(phone);
+    res.json({ ok: true });
   } catch (e) {
-    console.error('Bot de login:', e.message);
-    await new Promise(r => setTimeout(r, 5000));
+    res.status(400).json({ error: e.message });
   }
-  setImmediate(pollLoginBot);
-}
+}));
+app.post('/api/tg/verify', wrap(async (req, res) => {
+  const { phone, code, password } = req.body || {};
+  const p = String(phone || '').replace(/[^\d+]/g, '');
+  try {
+    const r = await tg.verifyCode(p, code, password);
+    if (r.need_password) return res.json({ need_password: true });
+    const sess = tg.encrypt(r.session);
+    // Si ya hay sesión iniciada (Ajustes), vincular el Telegram a esa cuenta
+    const h = req.headers.authorization || '';
+    if (h.startsWith('Bearer ')) {
+      try {
+        const cur = jwt.verify(h.slice(7), JWT_SECRET);
+        const clash = await db.get('SELECT id FROM users WHERE telegram_id = ? AND id != ?', r.me.id, cur.id);
+        if (clash) return res.status(400).json({ error: 'Esa cuenta de Telegram ya está vinculada a otro usuario de TeleFotos' });
+        await db.run('UPDATE users SET telegram_id = ?, telegram_session = ?, telegram_username = ? WHERE id = ?', r.me.id, sess, r.me.username, cur.id);
+        return res.json({ linked: true, user: await getUser(cur.id) });
+      } catch (err) { /* token inválido: seguir como login */ }
+    }
+    let user = await db.get('SELECT * FROM users WHERE telegram_id = ?', r.me.id);
+    let isNew = false;
+    if (!user) {
+      const name = [r.me.first_name, r.me.last_name].filter(Boolean).join(' ') || 'Usuario de Telegram';
+      const info = await db.run('INSERT INTO users (email, password_hash, name, telegram_id, telegram_username, telegram_session) VALUES (?, ?, ?, ?, ?, ?)',
+        `tg_${r.me.id}@telegram.local`, '', name, r.me.id, r.me.username, sess);
+      user = await db.get('SELECT * FROM users WHERE id = ?', info.lastInsertRowid);
+      isNew = true;
+    } else {
+      await db.run('UPDATE users SET telegram_session = ?, telegram_username = ? WHERE id = ?', sess, r.me.username, user.id);
+    }
+    const safe = await getUser(user.id);
+    res.json({ token: signToken(safe), user: safe, is_new: isNew });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+}));
 
 // SPA fallback
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
 initDb()
-  .then(() => { app.listen(PORT, '0.0.0.0', () => console.log(`📸 TeleFotos corriendo en http://localhost:${PORT}`)); pollLoginBot(); })
+  .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`📸 TeleFotos corriendo en http://localhost:${PORT}`)))
   .catch(e => { console.error('No se pudo conectar a la base de datos:', e); process.exit(1); });

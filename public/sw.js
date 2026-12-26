@@ -1,5 +1,5 @@
 /* TeleFotos Service Worker - red primero: siempre trae la versión publicada; la copia guardada solo se usa sin conexión */
-const CACHE = 'telefotos-v2';
+const CACHE = 'telefotos-v006';
 const SHELL = ['/', '/index.html', '/app.js', '/manifest.webmanifest', '/icon.svg'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
