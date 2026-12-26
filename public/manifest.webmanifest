@@ -1,0 +1,14 @@
+{
+  "name": "TeleFotos",
+  "short_name": "TeleFotos",
+  "description": "Tu Google Fotos con almacenamiento infinito en Telegram",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#ffffff",
+  "theme_color": "#1a73e8",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
