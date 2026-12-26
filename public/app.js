@@ -1,4 +1,4 @@
-const VERSION = 'v004 · 26/12/2026';
+const VERSION = 'v005 · 26/12/2026';
 /* TeleFotos - Frontend (PWA) */
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];

@@ -1,5 +1,5 @@
-/* TeleFotos Service Worker - cachea la app shell para uso offline/PWA */
-const CACHE = 'telefotos-v1';
+/* TeleFotos Service Worker - red primero: siempre trae la versión publicada; la copia guardada solo se usa sin conexión */
+const CACHE = 'telefotos-v2';
 const SHELL = ['/', '/index.html', '/app.js', '/manifest.webmanifest', '/icon.svg'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -11,10 +11,10 @@ self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (url.pathname.startsWith('/api/')) return; // la API siempre va a red
   e.respondWith(
-    caches.match(e.request).then(hit => hit || fetch(e.request).then(res => {
+    fetch(e.request).then(res => {
       const copy = res.clone();
       caches.open(CACHE).then(c => c.put(e.request, copy));
       return res;
-    }).catch(() => caches.match('/index.html')))
+    }).catch(() => caches.match(e.request).then(hit => hit || caches.match('/index.html')))
   );
 });
